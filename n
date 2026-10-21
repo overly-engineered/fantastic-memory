@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""n - quick notes in the terminal. Run `n -h` for help."""
+import curses
+import locale
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONFIG = Path.home() / ".config" / "n" / "config"
+TAG_RE = re.compile(r"(?<![\w#])(#[A-Za-z][\w-]*)")
+TAG, ACCENT, OK = 1, 2, 3
+KEYS = [("↑↓", "move"), ("⏎", "edit"), ("/", "search"), ("n", "new"),
+        ("d", "del"), ("?", "help"), ("q", "quit")]
+
+HELP = """\
+n - quick notes in the terminal
+
+  n           write a new note
+  n -l        go straight to the list
+  n -h        this help
+
+In vim
+  :wq         save and show all notes
+  :list       same as :wq
+
+In the list
+  ↑ ↓  j k    move              PgUp PgDn   scroll
+  ⏎  →  l     edit              /           search all notes (regex, like vim)
+  n           new note          d           delete
+  Esc         clear search      ?           help
+                                q           quit
+
+Notes
+  Plain markdown files in {root}
+  Tag notes with #words anywhere in the text.
+  Deleted notes go to .trash/ in that folder.
+
+Config
+  Set the notes folder with $NOTES_DIR or in {config}:
+    dir = ~/Dropbox/notes
+"""
+
+
+def tilde(path):
+    return str(path).replace(str(Path.home()), "~", 1)
+
+
+def help_text(root):
+    return HELP.format(root=tilde(root), config=tilde(CONFIG))
+
+
+def notes_dir():
+    d = os.environ.get("NOTES_DIR")
+    if not d and CONFIG.exists():
+        for line in CONFIG.read_text().splitlines():
+            key, _, val = line.partition("=")
+            if key.strip() == "dir" and val.strip():
+                d = val.strip()
+    return Path(d or "~/notes").expanduser()
+
+
+def load(root):
+    notes = []
+    for p in root.glob("*.md"):
+        try:
+            text = p.read_text(errors="replace")
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        notes.append({"path": p, "name": p.stem.replace("-", " "), "text": text,
+                      "tags": sorted(set(TAG_RE.findall(text))), "mtime": mtime})
+    notes.sort(key=lambda n: -n["mtime"])
+    return notes
+
+
+def slug(text):
+    for line in text.splitlines():
+        title = TAG_RE.sub("", line).strip("# \t")
+        s = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50].strip("-")
+        if s:
+            return s
+    return time.strftime("note-%Y%m%d-%H%M")
+
+
+def free_path(folder, stem):
+    path, date, i = folder / f"{stem}.md", time.strftime("%Y-%m-%d"), 2
+    if path.exists():
+        path = folder / f"{stem}-{date}.md"
+    while path.exists():
+        path = folder / f"{stem}-{date}-{i}.md"
+        i += 1
+    return path
+
+
+def search_re(q):
+    flags = 0 if any(c.isupper() for c in q) else re.I  # smartcase, like vim
+    try:
+        return re.compile(q, flags)
+    except re.error:
+        return re.compile(re.escape(q), flags)
+
+
+def vim_pattern(q):
+    case = "\\C" if any(c.isupper() for c in q) else "\\c"
+    try:
+        re.compile(q)
+        return "\\v" + case + q
+    except re.error:
+        return "\\V" + case + q.replace("\\", "\\\\")
+
+
+def ago(t):
+    s = time.time() - t
+    for secs, unit in ((31536000, "y"), (2592000, "mo"), (604800, "w"),
+                       (86400, "d"), (3600, "h"), (60, "m")):
+        if s >= secs:
+            return f"{int(s // secs)}{unit} ago"
+    return "just now"
+
+
+def edit(path, new=False, line=None, pattern=None):
+    """Open path in the editor. Returns True if the user typed :list."""
+    cmd = shlex.split(os.environ.get("EDITOR") or "vim")
+    if Path(cmd[0]).name in ("vim", "nvim", "vi"):
+        cmd += ["-c", "command! List w | cq 3",
+                "-c", "cnoreabbrev <expr> list (getcmdtype()==':' && getcmdline()=='list') ? 'List' : 'list'"]
+        if new:
+            cmd += ["-c", "set laststatus=2",
+                    "-c", r"setlocal statusline=%#Comment#\ new\ note\ ·\ :wq\ to\ save",
+                    "-c", "startinsert"]
+        if pattern:
+            cmd += ["-c", "let @/ = '%s'" % pattern.replace("'", "''"), "-c", "set hlsearch"]
+        if line:
+            cmd.append(f"+{line}")
+    return subprocess.call(cmd + [str(path)]) == 3
+
+
+def put(scr, y, x, s, attr=0, maxw=None):
+    h, w = scr.getmaxyx()
+    if y < 0 or y >= h or x < 0 or x >= w:
+        return
+    n = w - x if maxw is None else min(maxw, w - x)
+    if n > 0:
+        try:
+            scr.addnstr(y, x, s, n, attr)
+        except curses.error:
+            pass  # writing the bottom-right cell raises
+
+
+class UI:
+    def __init__(self, scr, root):
+        self.scr, self.root = scr, root
+        self.query, self.typing, self.toast = "", False, ""
+        self.sel = self.top = 0
+        self.color = curses.has_colors()
+        if self.color:
+            curses.use_default_colors()
+            pairs = [(curses.COLOR_MAGENTA, -1), (curses.COLOR_YELLOW, -1), (curses.COLOR_GREEN, -1)]
+            for i, (fg, bg) in enumerate(pairs, 1):
+                curses.init_pair(i, fg, bg)
+        # Reverse video reads well on any theme
+        self.sel_attr = curses.A_REVERSE | curses.A_BOLD
+        curses.curs_set(0)
+        self.reload()
+
+    def c(self, i):
+        return curses.color_pair(i) if self.color else 0
+
+    @property
+    def current(self):
+        return self.shown[self.sel][0] if self.shown else None
+
+    def reload(self, keep=None):
+        self.notes = load(self.root)
+        self.filter(keep)
+
+    def filter(self, keep=None):
+        # Rows are (note, line number, line). Searching gives one row per matching line.
+        self.rx = search_re(self.query) if self.query else None
+        if self.rx:
+            self.shown = [(n, i, line) for n in self.notes
+                          for i, line in enumerate(n["text"].splitlines(), 1) if self.rx.search(line)]
+        else:
+            self.shown = [(n, None, None) for n in self.notes]
+        paths = [r[0]["path"] for r in self.shown]
+        if keep in paths:
+            self.sel = paths.index(keep)
+        self.sel = max(0, min(self.sel, len(self.shown) - 1))
+
+    # ---- drawing ----
+
+    def draw(self):
+        s = self.scr
+        s.erase()
+        h, w = s.getmaxyx()
+        if h < 6 or w < 30:
+            put(s, 0, 0, "window too small")
+            s.refresh()
+            return
+        lw = w * 45 // 100 if w >= 80 else w
+        bh = h - 4
+
+        # Header
+        where = tilde(self.root)
+        put(s, 0, w - len(where) - 1, where, curses.A_DIM)
+        put(s, 0, 1, "✎ notes", self.c(ACCENT) | curses.A_BOLD)
+        tags = len({t for n in self.notes for t in n["tags"]})
+        info = f" · {len(self.notes)} notes · {tags} tags"
+        put(s, 0, 8, info, curses.A_DIM)
+        if self.query:
+            put(s, 0, 10 + len(info), f"/{self.query} · {len(self.shown)} matches",
+                self.c(ACCENT) | curses.A_BOLD)
+
+        # Frame
+        put(s, 1, 0, "─" * w, curses.A_DIM)
+        put(s, h - 2, 0, "─" * w, curses.A_DIM)
+        if lw < w:
+            put(s, 1, lw, "┬", curses.A_DIM)
+            put(s, h - 2, lw, "┴", curses.A_DIM)
+            for y in range(2, h - 2):
+                put(s, y, lw, "│", curses.A_DIM)
+
+        # Body
+        if not self.shown:
+            msg = "no matches" if self.query else "no notes yet · press n to write one"
+            put(s, 3, 3, msg, curses.A_DIM)
+        else:
+            self.top = max(min(self.top, self.sel), self.sel - bh + 1)
+            for y, i in enumerate(range(self.top, min(self.top + bh, len(self.shown))), 2):
+                self.draw_note(y, lw, i)
+            self.draw_preview(lw, w, bh)
+
+        # Footer
+        if self.typing:
+            put(s, h - 1, 0, f"/{self.query}▌", curses.A_BOLD)
+        elif self.toast:
+            put(s, h - 1, 1, self.toast, self.c(OK) | curses.A_BOLD)
+        else:
+            x = 1
+            for key, label in KEYS:
+                put(s, h - 1, x, key, self.c(ACCENT) | curses.A_BOLD)
+                x += len(key) + 1
+                put(s, h - 1, x, label, curses.A_DIM)
+                x += len(label) + 2
+        s.refresh()
+
+    def highlight(self, y, x, text, maxw):
+        for m in self.rx.finditer(text):
+            if m.start() >= maxw:
+                break
+            put(self.scr, y, x + m.start(), m.group(),
+                self.c(ACCENT) | curses.A_BOLD | curses.A_UNDERLINE, maxw - m.start())
+
+    def draw_note(self, y, lw, i):
+        s, (n, lineno, line) = self.scr, self.shown[i]
+        selected = i == self.sel
+        base = self.sel_attr if selected else 0
+        if selected:
+            put(s, y, 0, " " * lw, base, lw)
+            put(s, y, 1, "▶", base)
+        if lineno:
+            # Search hit: name:line  matching text
+            label = f"{n['name']}:{lineno}  "
+            put(s, y, 3, label, base or curses.A_DIM, lw - 4)
+            x, text = 3 + len(label), line.strip().expandtabs(4)
+            put(s, y, x, text, base, lw - x - 1)
+            if not selected:
+                self.highlight(y, x, text, lw - x - 1)
+            return
+        when = ago(n["mtime"])
+        tx = lw - len(when) - 1
+        put(s, y, tx, when, base or curses.A_DIM)
+        x = 3
+        name = n["name"][:max(0, tx - x - 1)]
+        put(s, y, x, name, base)
+        x += len(name) + 2
+        for t in n["tags"]:
+            if x + len(t) >= tx:
+                break
+            put(s, y, x, t, base or self.c(TAG))
+            x += len(t) + 1
+
+    def draw_preview(self, lw, w, bh):
+        if lw >= w:
+            return
+        s, x, pw = self.scr, lw + 2, w - lw - 3
+        lines = self.current["text"].expandtabs(4).splitlines() or ["(empty)"]
+        lineno = self.shown[self.sel][1]
+        start = max(0, lineno - 4) if lineno else 0  # show the hit with a little context
+        for y, line in enumerate(lines[start:start + bh], 2):
+            if re.match(r"#+\s", line):
+                put(s, y, x, line, self.c(ACCENT) | curses.A_BOLD, pw)
+            else:
+                cx = x
+                for j, part in enumerate(TAG_RE.split(line)):
+                    if cx >= x + pw:
+                        break
+                    put(s, y, cx, part, self.c(TAG) if j % 2 else 0, x + pw - cx)
+                    cx += len(part)
+            if self.rx:
+                self.highlight(y, x, line, pw)
+
+    # ---- prompts ----
+
+    def ask(self, label, default="", options=()):
+        """Read a line at the bottom. Tab cycles options. Returns None on Esc."""
+        s, buf, i = self.scr, "", -1
+        hint = f" (tab: {', '.join(options[:8])})" if options else ""
+        text = f" {label} [{default}]{hint}: "
+        curses.curs_set(1)
+        while True:
+            h, w = s.getmaxyx()
+            s.move(h - 1, 0)
+            s.clrtoeol()
+            put(s, h - 1, 0, text, self.c(ACCENT) | curses.A_BOLD)
+            put(s, h - 1, len(text), buf)
+            s.move(h - 1, min(len(text) + len(buf), w - 1))
+            k = s.get_wch()
+            if k in ("\n", "\r", curses.KEY_ENTER):
+                break
+            if k == "\x1b":
+                buf = None
+                break
+            if k == "\t" and options:
+                i = (i + 1) % len(options)
+                buf = options[i]
+            elif k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                buf = buf[:-1]
+            elif isinstance(k, str) and k.isprintable():
+                buf += k
+        curses.curs_set(0)
+        return None if buf is None else (buf.strip() or default)
+
+    def confirm(self, question):
+        h, _ = self.scr.getmaxyx()
+        self.scr.move(h - 1, 0)
+        self.scr.clrtoeol()
+        put(self.scr, h - 1, 1, f"{question} (y/n)", self.c(ACCENT) | curses.A_BOLD)
+        return self.scr.get_wch() in ("y", "Y")
+
+    # ---- actions ----
+
+    def run_editor(self, path, **kw):
+        curses.endwin()
+        try:
+            return edit(path, **kw)
+        finally:
+            # Drop late terminal replies vim leaves behind (they look like keypresses)
+            time.sleep(0.1)
+            curses.flushinp()
+            self.scr.clear()
+            curses.curs_set(0)
+
+    def new(self):
+        """Write a new note. Returns True if the user asked for the list."""
+        fd, tmp = tempfile.mkstemp(suffix=".md")
+        os.close(fd)
+        want_list = self.run_editor(tmp, new=True)
+        text = Path(tmp).read_text(errors="replace")
+        if text.strip():
+            # Save first so the note shows in the list while we ask for a name
+            path = free_path(self.root, slug(text))
+            path.write_text(text)
+            self.reload(keep=path)
+            self.draw()
+            name = slug(self.ask("Name", path.stem) or path.stem)
+            if name != path.stem:
+                path = path.rename(free_path(self.root, name))
+                self.reload(keep=path)
+            self.toast = f"✓ saved to {path.relative_to(self.root)}"
+        else:
+            self.toast = "· empty note discarded"
+        os.remove(tmp)
+        return want_list
+
+    def open(self):
+        n, lineno, _ = self.shown[self.sel]
+        if lineno:
+            self.run_editor(n["path"], line=lineno, pattern=vim_pattern(self.query))
+        else:
+            self.run_editor(n["path"])
+        self.reload(keep=n["path"])
+        if n["path"].exists() and n["path"].stat().st_mtime != n["mtime"]:
+            self.toast = f"✓ saved {n['path'].relative_to(self.root)}"
+
+    def delete(self):
+        n = self.current
+        if not self.confirm(f"Delete '{n['name']}'?"):
+            return
+        trash = self.root / ".trash"
+        trash.mkdir(exist_ok=True)
+        n["path"].rename(free_path(trash, n["path"].stem))
+        self.reload()
+        self.toast = "✓ moved to trash"
+
+    def help(self):
+        s = self.scr
+        s.erase()
+        for y, line in enumerate(help_text(self.root).splitlines(), 1):
+            put(s, y, 2, line, 0 if line.startswith(" ") else self.c(ACCENT) | curses.A_BOLD)
+        put(s, y + 2, 2, "press any key", curses.A_DIM)
+        s.refresh()
+        s.get_wch()
+
+    def step(self, d):
+        self.sel = max(0, min(self.sel + d, len(self.shown) - 1))
+
+    def run(self):
+        while True:
+            self.draw()
+            k = self.scr.get_wch()
+            self.toast = ""
+            # While typing a search, arrows still move; other keys edit the query
+            if self.typing and k not in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_NPAGE, curses.KEY_PPAGE):
+                if k in ("\n", "\r", curses.KEY_ENTER):
+                    self.typing = False
+                    continue
+                if k == "\x1b":
+                    self.query, self.typing = "", False
+                elif k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                    self.query = self.query[:-1]
+                elif isinstance(k, str) and k.isprintable():
+                    self.query += k
+                self.sel = 0
+                self.filter()
+                continue
+            page = max(1, self.scr.getmaxyx()[0] - 6)
+            if k in (curses.KEY_DOWN, "j"):
+                self.step(1)
+            elif k in (curses.KEY_UP, "k"):
+                self.step(-1)
+            elif k == curses.KEY_NPAGE:
+                self.step(page)
+            elif k == curses.KEY_PPAGE:
+                self.step(-page)
+            elif k in ("\n", "\r", "l", curses.KEY_ENTER, curses.KEY_RIGHT) and self.current:
+                self.open()
+            elif k == "/":
+                self.typing = True
+            elif k == "\x1b" and self.query:
+                self.query = ""
+                self.filter()
+            elif k == "n":
+                self.new()
+            elif k == "d" and self.current:
+                self.delete()
+            elif k == "?":
+                self.help()
+            elif k == "q":
+                return
+
+
+def app(scr, root, start_new):
+    ui = UI(scr, root)
+    if start_new:
+        ui.new()
+    ui.run()
+
+
+def main():
+    args = sys.argv[1:]
+    root = notes_dir()
+    if args and args != ["-l"]:
+        print(help_text(root))
+        sys.exit(0 if args[0] in ("-h", "--help") else 1)
+    root.mkdir(parents=True, exist_ok=True)
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        msg = curses.wrapper(app, root, not args)
+    except KeyboardInterrupt:
+        return
+    if msg:
+        print(msg)
+
+
+if __name__ == "__main__":
+    main()
