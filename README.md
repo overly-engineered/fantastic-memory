@@ -12,7 +12,7 @@ mkdir -p ~/.local/bin && ln -s "$PWD/n" ~/.local/bin/n
 
 ## Usage
 
-Write your note. Add a tag with #<string> to text content.
+Write your note. Add a tag with #my_tag to text content.
 
 ## Options
 
