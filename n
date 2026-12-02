@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """n - quick notes in the terminal. Run `n -h` for help."""
 import curses
+import fcntl
+import hashlib
 import locale
 import os
 import re
@@ -15,7 +17,7 @@ CONFIG = Path.home() / ".config" / "n" / "config"
 TAG_RE = re.compile(r"(?<![\w#])(#[A-Za-z][\w-]*)")
 TAG, ACCENT, OK = 1, 2, 3
 KEYS = [("↑↓", "move"), ("⏎", "edit"), ("/", "search"), ("n", "new"),
-        ("d", "del"), ("?", "help"), ("q", "quit")]
+        ("r", "rename"), ("d", "del"), ("?", "help"), ("q", "quit")]
 
 HELP = """\
 n - quick notes in the terminal
@@ -32,8 +34,8 @@ In the list
   ↑ ↓  j k    move              PgUp PgDn   scroll
   ⏎  →  l     edit              /           search all notes (regex, like vim)
   n           new note          d           delete
-  Esc         clear search      ?           help
-                                q           quit
+  r           rename            ?           help
+  Esc         clear search      q           quit
 
 Notes
   Plain markdown files in {root}
@@ -81,7 +83,8 @@ def load(root):
 def slug(text):
     for line in text.splitlines():
         title = TAG_RE.sub("", line).strip("# \t")
-        s = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:50].strip("-")
+        # Only drop what's unsafe in file names (incl. Windows/Dropbox); spaces become -
+        s = re.sub(r'[-\s/\\:*?"<>|\x00-\x1f]+', "-", title.lower()).strip("-.")[:50].strip("-.")
         if s:
             return s
     return time.strftime("note-%Y%m%d-%H%M")
@@ -95,6 +98,20 @@ def free_path(folder, stem):
         path = folder / f"{stem}-{date}-{i}.md"
         i += 1
     return path
+
+
+def lock(path):
+    """Lock a note for this window. Returns the open lock file, or None if another n has it.
+    The OS drops a flock when the file closes or n exits, so a crash never leaves a stale lock."""
+    d = Path(tempfile.gettempdir()) / "n-locks"  # outside the notes folder, so nothing syncs
+    d.mkdir(exist_ok=True)
+    f = open(d / hashlib.sha1(str(path.resolve()).encode()).hexdigest(), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        f.close()
+        return None
 
 
 def search_re(q):
@@ -378,23 +395,50 @@ class UI:
         os.remove(tmp)
         return want_list
 
+    def claim(self, n):
+        f = lock(n["path"])
+        if not f:
+            self.toast = f"· {n['name']} is open in another window"
+        return f
+
     def open(self):
         n, lineno, _ = self.shown[self.sel]
-        if lineno:
-            self.run_editor(n["path"], line=lineno, pattern=vim_pattern(self.query))
-        else:
-            self.run_editor(n["path"])
+        f = self.claim(n)
+        if not f:
+            return
+        with f:
+            if lineno:
+                self.run_editor(n["path"], line=lineno, pattern=vim_pattern(self.query))
+            else:
+                self.run_editor(n["path"])
         self.reload(keep=n["path"])
         if n["path"].exists() and n["path"].stat().st_mtime != n["mtime"]:
             self.toast = f"✓ saved {n['path'].relative_to(self.root)}"
 
+    def rename(self):
+        f = self.claim(self.current)
+        if not f:
+            return
+        old = self.current["path"]
+        with f:
+            name = self.ask("Rename", old.stem)
+            if not name or slug(name) == old.stem:
+                return
+            path = old.rename(free_path(self.root, slug(name)))
+        self.reload(keep=path)
+        self.toast = f"✓ renamed to {path.relative_to(self.root)}"
+
     def delete(self):
         n = self.current
-        if not self.confirm(f"Delete '{n['name']}'?"):
+        f = self.claim(n)
+        if not f:
             return
-        trash = self.root / ".trash"
-        trash.mkdir(exist_ok=True)
-        n["path"].rename(free_path(trash, n["path"].stem))
+        with f:
+            if not self.confirm(f"Delete '{n['name']}'?"):
+                return
+            trash = self.root / ".trash"
+            trash.mkdir(exist_ok=True)
+            n["path"].rename(free_path(trash, n["path"].stem))
         self.reload()
         self.toast = "✓ moved to trash"
 
@@ -447,6 +491,8 @@ class UI:
                 self.filter()
             elif k == "n":
                 self.new()
+            elif k == "r" and self.current:
+                self.rename()
             elif k == "d" and self.current:
                 self.delete()
             elif k == "?":
